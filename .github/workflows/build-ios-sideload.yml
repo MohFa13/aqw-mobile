@@ -29,10 +29,18 @@ on:
                     - 'auto'
                     - 'direct'
                     - 'gpu'
+            runner:
+                description: 'GitHub Mac to build on (try the other one if the build is stuck in the queue)'
+                required: true
+                default: 'macos-15-intel'
+                type: choice
+                options:
+                    - 'macos-15-intel'
+                    - 'macos-latest'
 
 jobs:
     build-ios:
-        runs-on: macos-latest
+        runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
         permissions:
             contents: write
         steps:
