@@ -40,7 +40,7 @@ jobs:
                     gh release download ${TAG:+"$TAG"} -R anthony-hyo/aqw-mobile -p '*-armv8.apk' -D apk
                     APK=$(ls apk/*-armv8.apk | head -1)
                     echo "Using $APK"
-                    unzip -q -o "$APK" 'assets/*' -d apk/x
+                    python -m zipfile -e "$APK" apk/x
                     cp "$(find apk/x -name Mobile.swf | head -1)" loader/Mobile.swf
                     cp "$(find apk/x -path '*gamefiles/game.swf' | head -1)" loader/gamefiles/game.swf
                     cp "$(find apk/x -path '*gamefiles/world-map.swf' | head -1)" loader/gamefiles/world-map.swf
@@ -84,6 +84,7 @@ jobs:
                 run: |
                     set -euo pipefail
                     IPA=$(ls AQWPocket-*.ipa)
-                    unzip -l "$IPA"
-                    unzip -l "$IPA" | grep -q 'gamefiles/game.swf'
+                    python -m zipfile -l "$IPA" > ipa.txt
+                    cat ipa.txt
+                    grep -q 'gamefiles/game.swf' ipa.txt
                     gh release create "ios-v$VERSION-$RENDER-win-$GITHUB_RUN_NUMBER" "$IPA" -R "$GITHUB_REPOSITORY" --title "AQW Pocket iOS v$VERSION ($RENDER)" --notes "Interpreter-mode IPA for sideloading, packaged on Windows. Re-sign with your Apple ID when installing."
