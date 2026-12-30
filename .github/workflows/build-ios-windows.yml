@@ -12,18 +12,16 @@ on:
         -   cron: '23 5,17 * * *'
     workflow_dispatch:
         inputs:
-            render_mode:
-                description: 'Render mode'
-                required: true
-                default: 'auto'
-                type: choice
-                options: ['auto', 'direct', 'gpu']
+            rebuild:
+                description: 'Build again even if this version is already published'
+                type: boolean
+                default: false
 
 concurrency: ios-build
 
 env:
     UPSTREAM: anthony-hyo/aqw-mobile
-    RENDER: ${{ github.event.inputs.render_mode || 'auto' }}
+    REBUILD: ${{ github.event.inputs.rebuild || 'false' }}
     GH_TOKEN: ${{ github.token }}
 
 jobs:
@@ -46,9 +44,8 @@ jobs:
                     VERSION=$(jq -r .tag_name release.json); VERSION=${VERSION#v}
                     [[ "$VERSION" =~ ^[0-9.]+$ ]]
                     TAG="ios-v$VERSION-$GAME"
-                    if [ "$RENDER" != auto ]; then TAG="$TAG-$RENDER"; fi
                     NEW=true
-                    if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > /dev/null 2>&1; then NEW=false; fi
+                    if [ "$REBUILD" != true ] && gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > /dev/null 2>&1; then NEW=false; fi
                     printf 'tag=%s\nnew=%s\nversion=%s\ngame=%s\n' "$TAG" "$NEW" "$VERSION" "$GAME" | tee -a "$GITHUB_OUTPUT"
 
             -   uses: dlang-community/setup-dlang@v1
@@ -99,7 +96,7 @@ jobs:
                     mkdir -p loader/gamefiles
                     cp swf/Mobile.swf loader/
                     cp swf/game.swf swf/world-map.swf loader/gamefiles/
-                    sed -i "s|<renderMode>.*</renderMode>|<renderMode>$RENDER</renderMode>|; s|<versionNumber>.*</versionNumber>|<versionNumber>$VERSION</versionNumber>|; s|<versionLabel>.*</versionLabel>|<versionLabel>$VERSION</versionLabel>|" loader/iOS-app.xml loader/Mobile-app.xml
+                    sed -i "s|<versionNumber>.*</versionNumber>|<versionNumber>$VERSION</versionNumber>|; s|<versionLabel>.*</versionLabel>|<versionLabel>$VERSION</versionLabel>|" loader/iOS-app.xml loader/Mobile-app.xml
                     python -m pip install --quiet pillow
                     python - <<'PY'
                     from PIL import Image
@@ -133,18 +130,38 @@ jobs:
                     if ($log -notmatch 'Game client loaded' -or $log -notmatch 'title loaded') { throw "The game did not reach the title screen" }
                     if ($log -match 'Error #\d+') { throw "The game reported an error" }
 
-            -   name: Build IPA
+            # Three versions, because which one runs coolest depends on the iPhone:
+            #   auto     full resolution, drawn by the processor
+            #   battery  standard resolution, drawn by the processor (far fewer pixels, softer picture)
+            #   direct   full resolution, put on screen by the graphics chip
+            -   name: Build IPAs
                 shell: pwsh
                 run: |
-                    $out = "AQWPocket-v$env:VERSION-$env:GAME-ios-$env:RENDER.ipa"
                     $icons = 29,40,58,60,76,80,87,120,152,167,180,1024 | ForEach-Object { "icons/icon-${_}x${_}.png" }
-                    adt -package -target ipa-test-interpreter -storetype pkcs12 -keystore sign/ios_cert.p12 -storepass pocket -provisioning-profile sign/ios.mobileprovision $out loader/iOS-app.xml -C loader Mobile.swf @icons gamefiles/game.swf gamefiles/world-map.swf
-                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    $base = Get-Content -Raw loader/iOS-app.xml
+                    foreach ($v in @(@('auto','auto','high'), @('battery','auto','standard'), @('direct','direct','high'))) {
+                      $xml = $base -replace '<renderMode>.*</renderMode>', "<renderMode>$($v[1])</renderMode>" -replace '<requestedDisplayResolution>.*</requestedDisplayResolution>', "<requestedDisplayResolution>$($v[2])</requestedDisplayResolution>"
+                      Set-Content loader/iOS-app.xml $xml
+                      Select-String -Path loader/iOS-app.xml -Pattern 'renderMode|requestedDisplayResolution' | ForEach-Object { $_.Line.Trim() }
+                      adt -package -target ipa-test-interpreter -storetype pkcs12 -keystore sign/ios_cert.p12 -storepass pocket -provisioning-profile sign/ios.mobileprovision "AQWPocket-v$env:VERSION-$env:GAME-ios-$($v[0]).ipa" loader/iOS-app.xml -C loader Mobile.swf @icons gamefiles/game.swf gamefiles/world-map.swf
+                      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    }
 
-            -   name: Publish IPA
+            -   name: Publish IPAs
                 run: |
                     set -euo pipefail
-                    IPA=$(ls AQWPocket-*.ipa)
-                    python -m zipfile -l "$IPA" > ipa.txt
-                    grep -q 'gamefiles/game.swf' ipa.txt
-                    gh release create "$TAG" "$IPA" -R "$GITHUB_REPOSITORY" --title "AQW Pocket iOS v$VERSION ($GAME)" --notes "AQW Pocket v$VERSION with Artix's $GAME game file. Interpreter-mode IPA for sideloading: re-sign it when installing."
+                    for IPA in AQWPocket-*.ipa; do python -m zipfile -l "$IPA" | grep 'gamefiles/game.swf'; done
+                    test "$(ls AQWPocket-*.ipa | wc -l)" = 3
+                    cat > notes.md <<EOF
+                    AQW Pocket v$VERSION with Artix's $GAME game file, for sideloading (re-sign when installing).
+
+                    * **battery**: softer picture, least work for the phone
+                    * **direct**: sharp picture, uses the graphics chip
+                    * **auto**: sharp picture, uses the processor (the original version)
+                    EOF
+                    if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+                      gh release upload "$TAG" AQWPocket-*.ipa --clobber -R "$GITHUB_REPOSITORY"
+                      gh release edit "$TAG" -F notes.md -R "$GITHUB_REPOSITORY"
+                    else
+                      gh release create "$TAG" AQWPocket-*.ipa -R "$GITHUB_REPOSITORY" --title "AQW Pocket iOS v$VERSION ($GAME)" -F notes.md
+                    fi
