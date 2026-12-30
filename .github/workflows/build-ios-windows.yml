@@ -1,16 +1,17 @@
 name: Build iOS on Windows (sideload)
 
-# Same interpreter-mode IPA as build-ios-sideload.yml, packaged on a Windows
-# runner with the iOS stubs and linker bundled in the AIR SDK. Use it when
-# GitHub's Mac runners are stuck in the queue.
+# Checks twice a day whether Artix has released a new game file, or the author a
+# new AQW Pocket version, and publishes a new IPA when either has changed.
+#
+# The game file is the newest official one with the author's mobile changes
+# merged in (see ios/merge_game.py). Nothing is published if the merge has a
+# conflict or the app fails to start with the merged game.
 
 on:
+    schedule:
+        -   cron: '23 5,17 * * *'
     workflow_dispatch:
         inputs:
-            release_tag:
-                description: 'aqw-mobile release to take game files from (blank = latest)'
-                required: false
-                default: ''
             render_mode:
                 description: 'Render mode'
                 required: true
@@ -18,8 +19,62 @@ on:
                 type: choice
                 options: ['auto', 'direct', 'gpu']
 
+concurrency: ios-build
+
+env:
+    UPSTREAM: anthony-hyo/aqw-mobile
+    RENDER: ${{ github.event.inputs.render_mode || 'auto' }}
+    GH_TOKEN: ${{ github.token }}
+
 jobs:
-    build-ios:
+    game:
+        runs-on: ubuntu-latest
+        outputs:
+            tag: ${{ steps.check.outputs.tag }}
+            new: ${{ steps.check.outputs.new }}
+            version: ${{ steps.check.outputs.version }}
+            game: ${{ steps.check.outputs.game }}
+        steps:
+            -   uses: actions/checkout@v4
+
+            -   name: Look for a new version
+                id: check
+                run: |
+                    set -euo pipefail
+                    GAME=$(python3 -c "import sys; sys.path.insert(0, 'ios'); import merge_game; print(merge_game.latest_name()[:-4])")
+                    gh api "repos/$UPSTREAM/releases/latest" > release.json
+                    VERSION=$(jq -r .tag_name release.json); VERSION=${VERSION#v}
+                    [[ "$VERSION" =~ ^[0-9.]+$ ]]
+                    TAG="ios-v$VERSION-$GAME"
+                    if [ "$RENDER" != auto ]; then TAG="$TAG-$RENDER"; fi
+                    NEW=true
+                    if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > /dev/null 2>&1; then NEW=false; fi
+                    printf 'tag=%s\nnew=%s\nversion=%s\ngame=%s\n' "$TAG" "$NEW" "$VERSION" "$GAME" | tee -a "$GITHUB_OUTPUT"
+
+            -   uses: dlang-community/setup-dlang@v1
+                if: steps.check.outputs.new == 'true'
+
+            -   name: Merge the mobile changes into the newest game file
+                if: steps.check.outputs.new == 'true'
+                run: |
+                    set -euo pipefail
+                    git clone -q --depth 1 https://github.com/CyberShadow/RABCDAsm.git /tmp/rab
+                    (cd /tmp/rab && dmd -run build_rabcdasm.d && sudo cp abcexport rabcdasm rabcasm abcreplace /usr/local/bin/)
+                    gh release download "$(jq -r .tag_name release.json)" -R "$UPSTREAM" -p '*-armv8.apk' -D apk
+                    unzip -qo apk/*-armv8.apk -d apk/x
+                    APP=$(dirname "$(find apk/x -name Mobile.swf | head -1)")
+                    mkdir swf && cp "$APP/Mobile.swf" "$APP/gamefiles/world-map.swf" swf/
+                    python3 ios/merge_game.py "$APP/gamefiles/game.swf" "$(jq -r .published_at release.json)" swf/game.swf /tmp/work
+
+            -   uses: actions/upload-artifact@v4
+                if: steps.check.outputs.new == 'true'
+                with:
+                    name: swf
+                    path: swf/
+
+    ipa:
+        needs: game
+        if: needs.game.outputs.new == 'true'
         runs-on: windows-latest
         permissions:
             contents: write
@@ -27,30 +82,24 @@ jobs:
             run:
                 shell: bash
         env:
-            GH_TOKEN: ${{ github.token }}
-            TAG: ${{ github.event.inputs.release_tag }}
-            RENDER: ${{ github.event.inputs.render_mode }}
+            TAG: ${{ needs.game.outputs.tag }}
+            VERSION: ${{ needs.game.outputs.version }}
+            GAME: ${{ needs.game.outputs.game }}
         steps:
             -   uses: actions/checkout@v4
 
-            -   name: Get game files from the Android release
-                run: |
-                    set -euo pipefail
-                    mkdir -p apk loader/gamefiles
-                    gh release download ${TAG:+"$TAG"} -R anthony-hyo/aqw-mobile -p '*-armv8.apk' -D apk
-                    APK=$(ls apk/*-armv8.apk | head -1)
-                    echo "Using $APK"
-                    python -m zipfile -e "$APK" apk/x
-                    cp "$(find apk/x -name Mobile.swf | head -1)" loader/Mobile.swf
-                    cp "$(find apk/x -path '*gamefiles/game.swf' | head -1)" loader/gamefiles/game.swf
-                    cp "$(find apk/x -path '*gamefiles/world-map.swf' | head -1)" loader/gamefiles/world-map.swf
-                    VERSION=$(basename "$APK" | sed -E 's/^AQWPocket-v?([0-9.]+).*/\1/')
-                    echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-                    sed -i "s|<renderMode>.*</renderMode>|<renderMode>$RENDER</renderMode>|; s|<versionNumber>.*</versionNumber>|<versionNumber>$VERSION</versionNumber>|; s|<versionLabel>.*</versionLabel>|<versionLabel>$VERSION</versionLabel>|" loader/iOS-app.xml
+            -   uses: actions/download-artifact@v4
+                with:
+                    name: swf
+                    path: swf
 
-            -   name: Make iOS icons and signing files
+            -   name: Prepare app files
                 run: |
                     set -euo pipefail
+                    mkdir -p loader/gamefiles
+                    cp swf/Mobile.swf loader/
+                    cp swf/game.swf swf/world-map.swf loader/gamefiles/
+                    sed -i "s|<renderMode>.*</renderMode>|<renderMode>$RENDER</renderMode>|; s|<versionNumber>.*</versionNumber>|<versionNumber>$VERSION</versionNumber>|; s|<versionLabel>.*</versionLabel>|<versionLabel>$VERSION</versionLabel>|" loader/iOS-app.xml loader/Mobile-app.xml
                     python -m pip install --quiet pillow
                     python - <<'PY'
                     from PIL import Image
@@ -71,20 +120,31 @@ jobs:
                     air-version: "51.3.1"
                     accept-license: yes
 
+            -   name: Check that the app starts
+                shell: pwsh
+                run: |
+                    $p = Start-Process -PassThru -FilePath "$env:AIR_HOME/bin/adl.exe" -ArgumentList '-profile','mobileDevice','-screensize','960x550:960x550','loader/Mobile-app.xml','loader' -RedirectStandardOutput adl.txt -RedirectStandardError adl-err.txt
+                    Start-Sleep 60
+                    $running = -not $p.HasExited
+                    if ($running) { Stop-Process $p; Start-Sleep 2 }
+                    $log = (Get-Content adl.txt, adl-err.txt) -join "`n"
+                    $log
+                    if (-not $running) { throw "The app closed by itself" }
+                    if ($log -notmatch 'Game client loaded' -or $log -notmatch 'title loaded') { throw "The game did not reach the title screen" }
+                    if ($log -match 'Error #\d+') { throw "The game reported an error" }
+
             -   name: Build IPA
                 shell: pwsh
                 run: |
-                    $out = "AQWPocket-v$env:VERSION-ios-$env:RENDER.ipa"
+                    $out = "AQWPocket-v$env:VERSION-$env:GAME-ios-$env:RENDER.ipa"
                     $icons = 29,40,58,60,76,80,87,120,152,167,180,1024 | ForEach-Object { "icons/icon-${_}x${_}.png" }
                     adt -package -target ipa-test-interpreter -storetype pkcs12 -keystore sign/ios_cert.p12 -storepass pocket -provisioning-profile sign/ios.mobileprovision $out loader/iOS-app.xml -C loader Mobile.swf @icons gamefiles/game.swf gamefiles/world-map.swf
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    Get-Item $out
 
-            -   name: Check and publish IPA
+            -   name: Publish IPA
                 run: |
                     set -euo pipefail
                     IPA=$(ls AQWPocket-*.ipa)
                     python -m zipfile -l "$IPA" > ipa.txt
-                    cat ipa.txt
                     grep -q 'gamefiles/game.swf' ipa.txt
-                    gh release create "ios-v$VERSION-$RENDER-win-$GITHUB_RUN_NUMBER" "$IPA" -R "$GITHUB_REPOSITORY" --title "AQW Pocket iOS v$VERSION ($RENDER)" --notes "Interpreter-mode IPA for sideloading, packaged on Windows. Re-sign with your Apple ID when installing."
+                    gh release create "$TAG" "$IPA" -R "$GITHUB_REPOSITORY" --title "AQW Pocket iOS v$VERSION ($GAME)" --notes "AQW Pocket v$VERSION with Artix's $GAME game file. Interpreter-mode IPA for sideloading: re-sign it when installing."
